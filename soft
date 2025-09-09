@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+PAR.Crypto — софт для арбитража подарков между маркетами Portals, Tonnel, MRKT
+
+ВАЖНО
+— Это рабочий каркас приложения с GUI + асинхронным движком и адаптерами маркетов.
+— Все реальные API вызовы помечены TODO. Вставьте свои ключи/эндпоинты.
+— Можно запускать в режиме ТЕСТ (ничего не покупает) и БОЕВОМ (покупает/листингует).
+— Интервал обновления: 1 сек (настраивается).
+— Учитываются МОДЕЛЬ, ФОН, СИМВОЛ, комиссии, мин. прибыль, «последняя продажа N дней».
+
+Зависимости (pip install ...):
+    PyQt6 httpx pydantic pyyaml tenacity
+
+Запуск:
+    python par_crypto_bot.py
+
+Файлы:
+    ./config.yaml — автосоздаётся при первом запуске, правьте под себя.
+    ./data/orders.db — SQLite база с ордерами/логами.
+
+Поддерживаемые связки (из коробки):
+    Portals→Tonnel, Tonnel→Portals, Portals→Portals, MRKT→Portals
+(добавить Mint/прочие — см. класс MarketMintAdapter и раздел TODO)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import random
+import sqlite3
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
+import httpx
+import yaml
+from pydantic import BaseModel, Field, validator
+from tenacity import retry, wait_fixed, stop_after_attempt
+
+# ------------------------------
+# Константы и утилиты
+# ------------------------------
+APP_NAME = "АвтоАрбитраж PAR.crypto"
+DATA_DIR = Path("./data")
+DB_PATH = DATA_DIR / "orders.db"
+CONFIG_PATH = Path("./config.yaml")
+
+DEFAULT_CONFIG = {
+    "api": {
+        "portals": {"api_key": "YOUR_KEY", "base_url": "https://api.portals.example"},
+        "tonnel": {"api_key": "YOUR_KEY", "base_url": "https://api.tonnel.example"},
+        "mrkt": {"api_key": "YOUR_KEY", "base_url": "https://api.mrkt.example"},
+        # "mint": {"api_key": "YOUR_KEY", "base_url": "https://api.mint.example"},
+    },
+    "bot": {
+        "min_price_ton": 0.0,
+        "max_price_ton": 100.0,
+        "min_profit_percent": 2.0,
+        "relist_delta": 0.01,  # отнимать от флора
+        "max_last_sale_days": 14,
+        "poll_interval_sec": 1.0,
+        "test_mode": True,
+        "enabled_pairs": [
+            "Portals-Tonnel",
+            "Tonnel-Portals",
+            "Portals-Portals",
+            "MRKT-Portals"
+        ],
+        "personal_watch": [
+            # примеры кастом-поиска (Личный поиск)
+            # {"model": "Dragon", "bg": "Gold", "symbol": "★", "max_price_ton": 5.5}
+        ],
+    },
+    "fees": {
+        # комиссии маркетов в % + фикс. комиссии перевода (тон)
+        "Portals": {"trade_fee_percent": 2.0, "transfer_fee_ton": 0.02},
+        "Tonnel": {"trade_fee_percent": 2.5, "transfer_fee_ton": 0.03},
+        "MRKT": {"trade_fee_percent": 2.0, "transfer_fee_ton": 0.02},
+        # "Mint": {"trade_fee_percent": 2.0, "transfer_fee_ton": 0.02},
+    }
+}
+
+SUPPORTED_PAIRS = {
+    "Portals-Tonnel": ("Portals", "Tonnel"),
+    "Tonnel-Portals": ("Tonnel", "Portals"),
+    "Portals-Portals": ("Portals", "Portals"),
+    "MRKT-Portals": ("MRKT", "Portals"),
+}
+
+# ------------------------------
+# Модели предметов и листингов
+# ------------------------------
+class Gift(BaseModel):
+    id: str
+    market: str
+    model: str
+    bg: str
+    symbol: str
+    price_ton: float
+    last_sale_days: Optional[int] = None
+
+class Listing(BaseModel):
+    gift: Gift
+    floor_ton: float
+
+# ------------------------------
+# Конфиг
+# ------------------------------
+class BotConfig(BaseModel):
+    min_price_ton: float
+    max_price_ton: float
+    min_profit_percent: float
+    relist_delta: float
+    max_last_sale_days: int
+    poll_interval_sec: float
+    test_mode: bool
+    enabled_pairs: List[str]
+    personal_watch: List[Dict[str, Any]]
+
+class AppConfig(BaseModel):
+    api: Dict[str, Dict[str, Any]]
+    bot: BotConfig
+    fees: Dict[str, Dict[str, float]]
+
+
+def load_config() -> AppConfig:
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH.write_text(yaml.safe_dump(DEFAULT_CONFIG, sort_keys=False), encoding="utf-8")
+    data = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    return AppConfig(
+        api=data["api"],
+        bot=BotConfig(**data["bot"]),
+        fees=data["fees"],
+    )
+
+# ------------------------------
+# База данных (sqlite)
+# ------------------------------
+class DB:
+    def __init__(self, path: Path):
+        self.path = path
+        DATA_DIR.mkdir(exist_ok=True, parents=True)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT,
+                from_market TEXT,
+                to_market TEXT,
+                gift_id TEXT,
+                model TEXT,
+                bg TEXT,
+                symbol TEXT,
+                buy_price REAL,
+                list_price REAL,
+                status TEXT,
+                details TEXT
+            );
+            """
+        )
+        self.conn.commit()
+
+    def log_order(self, row: Dict[str, Any]):
+        self.conn.execute(
+            """
+            INSERT INTO orders (ts, from_market, to_market, gift_id, model, bg, symbol, buy_price, list_price, status, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                datetime.utcnow().isoformat(),
+                row.get("from_market"), row.get("to_market"), row.get("gift_id"),
+                row.get("model"), row.get("bg"), row.get("symbol"),
+                row.get("buy_price"), row.get("list_price"), row.get("status"),
+                json.dumps(row.get("details", {}), ensure_ascii=False)
+            )
+        )
+        self.conn.commit()
+
+# ------------------------------
+# Адаптеры маркетов (заглушки с TODO)
+# ------------------------------
+class MarketAdapter:
+    name: str
+    def __init__(self, cfg: AppConfig):
+        self.cfg = cfg
+        self.session = httpx.AsyncClient(timeout=10)
+
+    async def close(self):
+        await self.session.aclose()
+
+    # Получить свежие листинги по фильтрам (модель/фон/символ, ценовой диапазон)
+    async def fetch_listings(self, model: Optional[str]=None, bg: Optional[str]=None, symbol: Optional[str]=None,
+                             min_price: float=0, max_price: float=math.inf) -> List[Listing]:
+        raise NotImplementedError
+
+    # История продаж для фильтра «последняя продажа N дней»
+    async def last_sale_days(self, gift_id: str) -> Optional[int]:
+        raise NotImplementedError
+
+    # Купить подарок
+    async def buy_gift(self, gift_id: str, price_ton: float) -> bool:
+        raise NotImplementedError
+
+    # Отправить на другой маркет / кошелёк
+    async def transfer_gift(self, gift_id: str, to_market: str) -> bool:
+        raise NotImplementedError
+
+    # Выставить на продажу
+    async def list_gift(self, gift_id: str, price_ton: float) -> bool:
+        raise NotImplementedError
+
+    # Текущий флор для конкретной комбинации
+    async def get_floor(self, model: str, bg: str, symbol: str) -> float:
+        raise NotImplementedError
+
+    # Переставить по флору-дельта
+    async def relist_best(self, gift_id: str, model: str, bg: str, symbol: str, delta: float) -> float:
+        floor = await self.get_floor(model, bg, symbol)
+        price = max(0.0, floor - delta)
+        await self.list_gift(gift_id, price)
+        return price
+
+    # Комиссия маркета
+    def trade_fee(self) -> float:
+        f = self.cfg.fees.get(self.name, {"trade_fee_percent": 0.0})
+        return float(f.get("trade_fee_percent", 0.0)) / 100.0
+
+    def transfer_fee_ton(self) -> float:
+        f = self.cfg.fees.get(self.name, {"transfer_fee_ton": 0.0})
+        return float(f.get("transfer_fee_ton", 0.0))
+
+# Для демонстрации используем генератор данных (mock)
+class MockMixin:
+    name: str
+    async def _fake_pool(self) -> List[Listing]:
+        # Синтетические листинги для тестов
+        models = ["Dragon", "Phoenix", "Tiger", "Unicorn"]
+        bgs = ["Gold", "Silver", "Blue", "Red"]
+        symbols = ["★", "", "", ""]
+        items = []
+        for _ in range(random.randint(6, 12)):
+            gift = Gift(
+                id=f"{self.name}-{random.randint(10000,99999)}",
+                market=self.name,
+                model=random.choice(models),
+                bg=random.choice(bgs),
+                symbol=random.choice(symbols),
+                price_ton=round(random.uniform(0.5, 15.0), 2)
+            )
+            items.append(Listing(gift=gift, floor_ton=round(gift.price_ton - random.uniform(0.0, 0.3), 2)))
+        return items
+
+    async def fetch_listings(self, model=None, bg=None, symbol=None, min_price=0, max_price=math.inf) -> List[Listing]:
+        pool = await self._fake_pool()
+        out: List[Listing] = []
+        for lst in pool:
+            g = lst.gift
+            if model and g.model != model:
+                continue
+            if bg and g.bg != bg:
+                continue
+            if symbol and g.symbol != symbol:
+                continue
+            if not (min_price <= g.price_ton <= max_price):
+                continue
+            lst.gift.last_sale_days = random.randint(0, 21)
+            out.append(lst)
+        return out
+
+    async def last_sale_days(self, gift_id: str) -> Optional[int]:
+        return random.randint(0, 21)
+
+    async def buy_gift(self, gift_id: str, price_ton: float) -> bool:
+        await asyncio.sleep(0.05)
+        return True  # TODO: реальный вызов покупки
+
+    async def transfer_gift(self, gift_id: str, to_market: str) -> bool:
+        await asyncio.sleep(0.05)
+        return True  # TODO: реальный трансфер NFT/подарка
+
+    async def list_gift(self, gift_id: str, price_ton: float) -> bool:
+        await asyncio.sleep(0.05)
+        return True  # TODO: реальный выставление на продажу
+
+    async def get_floor(self, model: str, bg: str, symbol: str) -> float:
+        # В реальности – запрос к API по фильтрам
+        return round(random.uniform(0.4, 15.0), 2)
+
+class MarketPortalsAdapter(MockMixin, MarketAdapter):
+    name = "Portals"
+
+class MarketTonnelAdapter(MockMixin, MarketAdapter):
+    name = "Tonnel"
+
+class MarketMRKTAdapter(MockMixin, MarketAdapter):
+    name = "MRKT"
+
+# class MarketMintAdapter(MockMixin, MarketAdapter):
+#     name = "Mint"
+
+# ------------------------------
+# Расчёт экономики сделки
+# ------------------------------
+@dataclass
+class Deal:
+    from_market: str
+    to_market: str
+    listing: Listing
+    target_list_price: float
+    est_profit_ton: float
+    est_profit_percent: float
+
+
+def calc_target_list_price(floor_to: float, relist_delta: float) -> float:
+    return max(0.0, round(floor_to - relist_delta, 2))
+
+
+def calc_profit(
+    buy_price: float,
+    list_price: float,
+    fee_from: float,
+    fee_to: float,
+    transfer_fee_from: float,
+    transfer_fee_to: float,
+) -> Tuple[float, float]:
+    # Покупка + комиссия покупки на from
+    cost = buy_price * (1 + fee_from) + transfer_fee_from + transfer_fee_to
+    # Доход после продажи на to
+    revenue = list_price * (1 - fee_to)
+    profit = revenue - cost
+    pp = (profit / cost * 100) if cost > 0 else 0.0
+    return round(profit, 4), round(pp, 2)
+
+# ------------------------------
+# Движок арбитража
+# ------------------------------
+class ArbitrageEngine:
+    def __init__(self, cfg: AppConfig, db: DB, ui_logger):
+        self.cfg = cfg
+        self.db = db
+        self.ui_log = ui_logger
+        self.adapters: Dict[str, MarketAdapter] = {
+            "Portals": MarketPortalsAdapter(cfg),
+            "Tonnel": MarketTonnelAdapter(cfg),
+            "MRKT": MarketMRKTAdapter(cfg),
+            # "Mint": MarketMintAdapter(cfg),
+        }
+        self._running = False
+
+    async def close(self):
+        for a in self.adapters.values():
+            await a.close()
+
+    async def _find_deals_once(self) -> List[Deal]:
+        deals: List[Deal] = []
+        bc = self.cfg.bot
+        # Перебираем включённые связки
+        for pair in bc.enabled_pairs:
+            if pair not in SUPPORTED_PAIRS:
+                continue
+            s_from, s_to = SUPPORTED_PAIRS[pair]
+            a_from = self.adapters[s_from]
+            a_to = self.adapters[s_to]
+            listings = await a_from.fetch_listings(min_price=bc.min_price_ton, max_price=bc.max_price_ton)
+            for lst in listings:
+                g = lst.gift
+                # фильтр по последней продаже
+                lsd = g.last_sale_days if g.last_sale_days is not None else (await a_from.last_sale_days(g.id))
+                if lsd is not None and lsd > bc.max_last_sale_days:
+                    continue
+                # флор на целевом рынке
+                floor_to = await a_to.get_floor(g.model, g.bg, g.symbol)
+                target_list = calc_target_list_price(floor_to, bc.relist_delta)
+                profit, pp = calc_profit(
+                    buy_price=g.price_ton,
+                    list_price=target_list,
+                    fee_from=a_from.trade_fee(),
+                    fee_to=a_to.trade_fee(),
+                    transfer_fee_from=a_from.transfer_fee_ton(),
+                    transfer_fee_to=a_to.transfer_fee_ton(),
+                )
+                if pp >= bc.min_profit_percent and profit > 0:
+                    deals.append(Deal(
+                        from_market=s_from,
+                        to_market=s_to,
+                        listing=lst,
+                        target_list_price=target_list,
+                        est_profit_ton=profit,
+                        est_profit_percent=pp,
+                    ))
+        # сортировка по доходности
+        deals.sort(key=lambda d: (d.est_profit_percent, d.est_profit_ton), reverse=True)
+        return deals
+
+    async def run_personal_watch(self):
+        bc = self.cfg.bot
+        for watch in bc.personal_watch:
+            model = watch.get("model")
+            bg = watch.get("bg")
+            symbol = watch.get("symbol")
+            mx = float(watch.get("max_price_ton", bc.max_price_ton))
+            # Ловим на всех маркетах
+            for name, ad in self.adapters.items():
+                lsts = await ad.fetch_listings(model=model, bg=bg, symbol=symbol, min_price=bc.min_price_ton, max_price=mx)
+                for lst in lsts:
+                    g = lst.gift
+                    msg = f"[WATCH] {name} {g.model}/{g.bg}/{g.symbol} по {g.price_ton} TON"
+                    self.ui_log(msg)
+                    if not bc.test_mode:
+                        ok = await ad.buy_gift(g.id, g.price_ton)
+                        self.db.log_order({
+                            "from_market": name, "to_market": name, "gift_id": g.id,
+                            "model": g.model, "bg": g.bg, "symbol": g.symbol,
+                            "buy_price": g.price_ton, "list_price": None, "status": "WATCH_BUY"})
+                        self.ui_log(f"Куплен (личный поиск): {g.id} | ok={ok}")
+
+    async def run_cycle(self):
+        deals = await self._find_deals_once()
+        bc = self.cfg.bot
+        if not deals:
+            self.ui_log("Нет выгодных связок сейчас…")
+            return
+        for d in deals:
+            g = d.listing.gift
+            self.ui_log(
+                f"DEAL {d.from_market}→{d.to_market} | {g.model}/{g.bg}/{g.symbol} | buy {g.price_ton} → list {d.target_list_price} | +{d.est_profit_ton} TON ({d.est_profit_percent}%)"
+            )
+            if not bc.test_mode:
+                # Покупаем, переносим, листингуем
+                ok1 = await self.adapters[d.from_market].buy_gift(g.id, g.price_ton)
+                ok2 = await self.adapters[d.from_market].transfer_gift(g.id, d.to_market)
+                ok3 = await self.adapters[d.to_market].list_gift(g.id, d.target_list_price)
+                self.db.log_order({
+                    "from_market": d.from_market, "to_market": d.to_market, "gift_id": g.id,
+                    "model": g.model, "bg": g.bg, "symbol": g.symbol,
+                    "buy_price": g.price_ton, "list_price": d.target_list_price, "status": "EXECUTED",
+                    "details": {"ok_buy": ok1, "ok_transfer": ok2, "ok_list": ok3}
+                })
+                self.ui_log(f"EXECUTED {g.id}: buy={ok1} transfer={ok2} list={ok3}")
+
+    async def run_relist_all(self):
+        # В реальности: пробегаем по своим активным листингам и переставляем под флор-дельта
+        bc = self.cfg.bot
+        delta = bc.relist_delta
+        for market, ad in self.adapters.items():
+            # TODO: получить активные листинги пользователя
+            for i in range(random.randint(0, 2)):
+                gid = f"{market}-OWN-{random.randint(100,999)}"
+                model, bg, sym = random.choice([("Dragon","Gold","★"),("Phoenix","Blue","")])
+                new_price = await ad.relist_best(gid, model, bg, sym, delta)
+                self.ui_log(f"Переставлен {gid} @ {market} на {new_price} TON (флор-дельта={delta})")
+
+# ------------------------------
+# GUI на PyQt6
+# ------------------------------
+from PyQt6 import QtCore, QtGui, QtWidgets
+
+class LogHandler(QtCore.QObject):
+    appended = QtCore.pyqtSignal(str)
+    def __call__(self, text: str):
+        self.appended.emit(text)
+
+class Worker(QtCore.QThread):
+    log = QtCore.pyqtSignal(str)
+    startedFlag = QtCore.pyqtSignal()
+    stoppedFlag = QtCore.pyqtSignal()
+
+    def __init__(self, engine: ArbitrageEngine):
+        super().__init__()
+        self.engine = engine
+        self.running = False
+
+    def run(self):
+        self.running = True
+        self.startedFlag.emit()
+        asyncio.run(self._amain())
+        self.stoppedFlag.emit()
+
+    async def _amain(self):
+        cfg = self.engine.cfg.bot
+        try:
+            while self.running:
+                await self.engine.run_cycle()
+                await asyncio.sleep(cfg.poll_interval_sec)
+        finally:
+            await self.engine.close()
+
+    def stop(self):
+        self.running = False
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1100, 680)
+        self.cfg = load_config()
+        self.db = DB(DB_PATH)
+        self.ui_log = LogHandler()
+        self.engine = ArbitrageEngine(self.cfg, self.db, self.ui_log)
+        self.worker: Optional[Worker] = None
+
+        self._build_ui()
+        self._wire()
+
+    # ------------- UI сборка -------------
+    def _build_ui(self):
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+
+        layout = QtWidgets.QHBoxLayout(central)
+        # Левая панель
+        self.sidebar = QtWidgets.QListWidget()
+        self.sidebar.addItems([
+            "Главная",
+            "Настройки парсинга",
+            "Настройки API",
+            "Настройки подарков",
+            "Добавить подарок",
+            "Авторизация",
+            "Добавить прокси",
+            "Запустить Resale",
+            "Помощь",
+        ])
+        self.sidebar.setMaximumWidth(220)
+        layout.addWidget(self.sidebar)
+
+        # Правая часть: лог + кнопки
+        right = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(right)
+
+        self.log = QtWidgets.QTextEdit()
+        self.log.setReadOnly(True)
+        v.addWidget(self.log, 1)
+
+        btns = QtWidgets.QHBoxLayout()
+        self.btn_personal = QtWidgets.QPushButton("Личный поиск")
+        self.btn_start = QtWidgets.QPushButton("Начать парсинг")
+        self.btn_test = QtWidgets.QPushButton("Тест настроек")
+        btns.addWidget(self.btn_personal)
+        btns.addWidget(self.btn_start)
+        btns.addWidget(self.btn_test)
+        v.addLayout(btns)
+
+        # Нижняя строка состояния и быстрые настройки
+        form = QtWidgets.QFormLayout()
+        self.sp_min = QtWidgets.QDoubleSpinBox(); self.sp_min.setPrefix("мин: "); self.sp_min.setRange(0, 9999); self.sp_min.setValue(self.cfg.bot.min_price_ton)
+        self.sp_max = QtWidgets.QDoubleSpinBox(); self.sp_max.setPrefix("макс: "); self.sp_max.setRange(0, 9999); self.sp_max.setValue(self.cfg.bot.max_price_ton)
+        self.sp_profit = QtWidgets.QDoubleSpinBox(); self.sp_profit.setSuffix(" %"); self.sp_profit.setRange(0, 100); self.sp_profit.setValue(self.cfg.bot.min_profit_percent)
+        self.sp_delta = QtWidgets.QDoubleSpinBox(); self.sp_delta.setPrefix("Δ флора: "); self.sp_delta.setDecimals(3); self.sp_delta.setSingleStep(0.001); self.sp_delta.setRange(0, 10); self.sp_delta.setValue(self.cfg.bot.relist_delta)
+        self.sp_days = QtWidgets.QSpinBox(); self.sp_days.setRange(0, 365); self.sp_days.setValue(self.cfg.bot.max_last_sale_days)
+        self.cb_live = QtWidgets.QCheckBox("Боевой режим (покупает/листингует)")
+        self.cb_live.setChecked(not self.cfg.bot.test_mode)
+
+        form.addRow("Ценовой диапазон TON", self._hbox(self.sp_min, self.sp_max))
+        form.addRow("Мин. прибыль", self.sp_profit)
+        form.addRow("Отнимать от флора", self.sp_delta)
+        form.addRow("Последняя продажа ≤ дней", self.sp_days)
+        form.addRow("Режим", self.cb_live)
+        v.addLayout(form)
+
+        layout.addWidget(right, 1)
+
+    def _hbox(self, *widgets):
+        w = QtWidgets.QWidget(); l = QtWidgets.QHBoxLayout(w); l.setContentsMargins(0,0,0,0)
+        for k in widgets: l.addWidget(k)
+        return w
+
+    # ------------- wiring -------------
+    def _wire(self):
+        self.btn_start.clicked.connect(self.on_start)
+        self.btn_test.clicked.connect(self.on_test)
+        self.btn_personal.clicked.connect(self.on_personal)
+        self.ui_log.appended.connect(self.append_log)
+        self.cb_live.stateChanged.connect(self.on_toggle_live)
+        self.sp_min.valueChanged.connect(self._save_cfg)
+        self.sp_max.valueChanged.connect(self._save_cfg)
+        self.sp_profit.valueChanged.connect(self._save_cfg)
+        self.sp_delta.valueChanged.connect(self._save_cfg)
+        self.sp_days.valueChanged.connect(self._save_cfg)
+
+    def append_log(self, text: str):
+        ts = datetime.now().strftime("[%H:%M:%S]")
+        self.log.append(f"{ts} {text}")
+
+    def _save_cfg(self):
+        # сохранить быстрые настройки в config.yaml
+        bot = self.cfg.bot
+        bot.min_price_ton = float(self.sp_min.value())
+        bot.max_price_ton = float(self.sp_max.value())
+        bot.min_profit_percent = float(self.sp_profit.value())
+        bot.relist_delta = float(self.sp_delta.value())
+        bot.max_last_sale_days = int(self.sp_days.value())
+        out = {
+            "api": self.cfg.api,
+            "bot": bot.model_dump(),
+            "fees": self.cfg.fees,
+        }
+        CONFIG_PATH.write_text(yaml.safe_dump(out, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+    def on_toggle_live(self):
+        self.cfg.bot.test_mode = not self.cb_live.isChecked()
+        self._save_cfg()
+        self.append_log("Режим: " + ("БОЕВОЙ" if not self.cfg.bot.test_mode else "ТЕСТ"))
+
+    def _start_worker(self):
+        if self.worker and self.worker.isRunning():
+            self.append_log("Уже запущено")
+            return
+        self.worker = Worker(self.engine)
+        self.worker.log.connect(self.append_log)
+        self.worker.startedFlag.connect(lambda: self.append_log("Парсинг запущен"))
+        self.worker.stoppedFlag.connect(lambda: self.append_log("Парсинг остановлен"))
+        self.worker.start()
+
+    def on_start(self):
+        self.cfg.bot.test_mode = not self.cb_live.isChecked()
+        self._save_cfg()
+        self._start_worker()
+
+    def on_test(self):
+        self.cb_live.setChecked(False)
+        self.cfg.bot.test_mode = True
+        self._save_cfg()
+        self._start_worker()
+
+    def on_personal(self):
+        asyncio.ensure_future(self.engine.run_personal_watch())
+        self.append_log("Личный поиск запущен разово…")
+
+    def closeEvent(self, e: QtGui.QCloseEvent):
+        try:
+            if self.worker and self.worker.isRunning():
+                self.worker.stop()
+                self.worker.wait(2000)
+        finally:
+            return super().closeEvent(e)
+
+# ------------------------------
+# main
+# ------------------------------
+if __name__ == "__main__":
+    app = QtWidgets.QApplication(sys.argv)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
